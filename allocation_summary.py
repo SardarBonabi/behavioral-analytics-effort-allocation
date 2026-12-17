@@ -3,21 +3,12 @@
 These summaries are workflow examples, not empirical results or causal estimates.
 """
 import numpy as np
+import pandas as pd
+
 from allocation_features import PUBLIC_ACTIVITIES, build_allocation_features
 
 
-def summarize_weekly_allocation(panel, *, segment_columns=()):
-    """Report pooled contribution share and mean active-developer share separately.
-
-    Each input row is one completely observed developer-week. Inactive rows count
-    toward observed coverage but have undefined individual shares. No absent rows
-    are filled with zeros. The pooled share weights developers by contribution
-    volume; the active mean gives equal weight to developers with positive totals.
-    Optional caller-supplied segment columns preserve the same denominators within
-    each observed week/segment combination. Missing segment assignments fail rather
-    than silently dropping observations. These are descriptive slices, not segment
-    treatment effects; segment definitions and timing remain the caller's concern.
-    """
+def _summary_inputs(panel, segment_columns):
     features = build_allocation_features(panel)
     if not isinstance(segment_columns, (list, tuple)) or any(
         not isinstance(name, str) or not name.strip() for name in segment_columns
@@ -34,7 +25,22 @@ def summarize_weekly_allocation(panel, *, segment_columns=()):
         raise ValueError("Segment column is missing")
     if features[list(segment_columns)].isna().any().any():
         raise ValueError("Segment assignments must be observed")
-    keys = ["week", *segment_columns]
+    return features, ["week", *segment_columns]
+
+
+def summarize_weekly_allocation(panel, *, segment_columns=()):
+    """Report pooled contribution share and mean active-developer share separately.
+
+    Each input row is one completely observed developer-week. Inactive rows count
+    toward observed coverage but have undefined individual shares. No absent rows
+    are filled with zeros. The pooled share weights developers by contribution
+    volume; the active mean gives equal weight to developers with positive totals.
+    Optional caller-supplied segment columns preserve the same denominators within
+    each observed week/segment combination. Missing segment assignments fail rather
+    than silently dropping observations. These are descriptive slices, not segment
+    treatment effects; segment definitions and timing remain the caller's concern.
+    """
+    features, keys = _summary_inputs(panel, segment_columns)
     with np.errstate(over="ignore", invalid="ignore"):
         summary = features.groupby(keys, observed=True).agg(
             observed_developers=("developer", "size"),
@@ -49,3 +55,39 @@ def summarize_weekly_allocation(panel, *, segment_columns=()):
         summary.total_contributions.where(summary.total_contributions.gt(0))
     )
     return summary.reset_index()
+
+
+def summarize_activity_mix(panel, *, segment_columns=()):
+    """Break pooled weekly activity into seven public categories and a private total.
+
+    Each row reports one category within a week and optional segment. Its share
+    uses all contributions in that group, so the seven public shares sum to the
+    pooled public share. Zero-volume groups have undefined shares. A developer
+    may contribute to multiple categories, so contributor counts can overlap.
+    """
+    features, keys = _summary_inputs(panel, segment_columns)
+    if {"activity", "contributions", "contributors", "share_of_total"}.intersection(keys):
+        raise ValueError("Segment names must be separate from activity mix fields")
+
+    activities = [*PUBLIC_ACTIVITIES, "private_contributions"]
+    counts = features[[*activities, "total_contributions"]].astype("float64")
+    groups = [features[key] for key in keys]
+    with np.errstate(over="ignore", invalid="ignore"):
+        volumes = counts.groupby(groups, observed=True).sum()
+    if not np.isfinite(volumes.to_numpy()).all():
+        raise ValueError("Weekly summary exceeds the supported numeric range")
+
+    # Aggregate before reshaping to avoid expanding every developer-week eightfold.
+    contributors = features[activities].gt(0).groupby(groups, observed=True).sum()
+    total = volumes["total_contributions"]
+    denominator = total.where(total.gt(0))
+    parts = []
+    for activity in activities:
+        parts.append(pd.DataFrame({
+            "activity": activity,
+            "contributions": volumes[activity],
+            "contributors": contributors[activity],
+            "total_contributions": total,
+            "share_of_total": volumes[activity].div(denominator),
+        }))
+    return pd.concat(parts).reset_index()
