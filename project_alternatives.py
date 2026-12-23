@@ -13,6 +13,34 @@ def build_entry_choices(records, coverage, alternatives: pd.DataFrame) -> pd.Dat
     the week starts. The caller defines the candidate universe and sampling
     design. Entries outside that universe never expand the set after the fact.
     """
+    choices, _, _ = _entry_data(records, coverage, alternatives)
+    return choices
+
+
+def summarize_entry_coverage(records, coverage, alternatives: pd.DataFrame) -> pd.DataFrame:
+    """Measure how many first observed entries the frozen candidates capture.
+
+    Report every verified developer-week, including weeks without candidates.
+    A capture rate is undefined without an observed entry. This diagnostic
+    describes the supplied candidate set, which may be intentionally sampled.
+    Keep it separate from pre-decision features.
+    """
+    choices, first, calendar = _entry_data(records, coverage, alternatives)
+    keys = ["developer", "week"]
+    counts = choices.groupby(keys, observed=True).agg(
+        candidate_projects=("project", "size"),
+        captured_entries=("entered", "sum"),
+    )
+    report = counts.reindex(calendar, fill_value=0)
+    observed = first.groupby(keys, observed=True).size().reindex(calendar, fill_value=0)
+    report["observed_entries"] = observed
+    report["outside_entries"] = observed - report["captured_entries"]
+    report["capture_rate"] = report["captured_entries"].div(observed.where(observed.gt(0)))
+    return report.reset_index()
+
+
+def _entry_data(records, coverage, alternatives):
+    """Build labels and their coverage denominator from one history snapshot."""
     keys = ["developer", "project", "week"]
     required = [*keys, "as_of"]
     reserved = {"entered", "choice_group", "first_observed_week"}
@@ -32,13 +60,14 @@ def build_entry_choices(records, coverage, alternatives: pd.DataFrame) -> pd.Dat
     if not alternatives["as_of"].astype("string").lt(alternatives["week"].astype("string")).all():
         raise ValueError("Candidate information must precede the decision week")
 
-    first = history.loc[history["first_observed_entry"], keys].rename(
-        columns={"week": "first_observed_week"}
+    first = history.loc[history["first_observed_entry"], keys]
+    choices = alternatives.merge(
+        first.rename(columns={"week": "first_observed_week"}),
+        on=["developer", "project"], how="left", validate="m:1",
     )
-    choices = alternatives.merge(first, on=["developer", "project"], how="left", validate="m:1")
     first_week = choices.pop("first_observed_week").astype("string")
     decision_week = choices["week"].astype("string")
     if first_week.lt(decision_week).any():
         raise ValueError("A previously joined project is in the new-project choice set")
     choices["entered"] = first_week.eq(decision_week).fillna(False).astype(int)
-    return choices
+    return choices, first, calendar
