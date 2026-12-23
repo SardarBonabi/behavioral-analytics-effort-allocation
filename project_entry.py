@@ -16,11 +16,13 @@ def fit_entry_model(choices: pd.DataFrame, feature_columns: list[str]):
     Group-constant effects, including a standalone Italy-by-ban term, cannot be
     identified with developer-week conditioning. Interactions must vary across
     alternatives. This sample does not implement causal effect estimation.
+    Validated nullable numeric features and binary labels are converted to plain
+    numeric dtypes for the estimator. Feature names and original units are kept.
     """
     eligible = prepare_choice_sets(choices, feature_columns)
     from statsmodels.discrete.conditional_models import ConditionalLogit
 
-    model = ConditionalLogit(
-        eligible["entered"], eligible[feature_columns], groups=eligible["choice_group"]
-    )
+    outcome = eligible["entered"].astype("int64")
+    predictors = eligible[feature_columns].astype("float64")
+    model = ConditionalLogit(outcome, predictors, groups=eligible["choice_group"])
     return model.fit(disp=False)
