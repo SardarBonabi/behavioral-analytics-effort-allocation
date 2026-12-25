@@ -91,3 +91,29 @@ def summarize_activity_mix(panel, *, segment_columns=()):
             "share_of_total": volumes[activity].div(denominator),
         }))
     return pd.concat(parts).reset_index()
+
+
+def summarize_visibility(panel, *, segment_columns=()):
+    """Count developers by public and private participation in each observed week.
+
+    The four groups are mutually exclusive. A developer with zero contributions
+    is inactive only when the input week is complete. Compare the counts with
+    weekly allocation shares to distinguish participation from volume.
+    """
+    features, keys = _summary_inputs(panel, segment_columns)
+    categories = ["public_only", "private_only", "both", "inactive"]
+    if set(categories).intersection(keys):
+        raise ValueError("Segment names must be separate from visibility counts")
+
+    public = features["public_contributions"].gt(0)
+    private = features["private_contributions"].gt(0)
+    flags = pd.DataFrame({
+        "public_only": public & ~private,
+        "private_only": private & ~public,
+        "both": public & private,
+        "inactive": ~public & ~private,
+    })
+    groups = [features[key] for key in keys]
+    counts = flags.groupby(groups, observed=True).sum()
+    counts["observed_developers"] = counts[categories].sum(axis=1)
+    return counts.reset_index()
