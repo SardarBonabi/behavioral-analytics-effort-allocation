@@ -4,12 +4,11 @@ Research under review. No live clients, credentials or private job manifests.
 """
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Callable, ContextManager, Iterable
+from typing import Callable, ContextManager, Iterable, Iterator
 
 from collection_contracts import CollectionError, Job, Permanent, Source, Store
 from collection_transforms import normalize_page
 from collection_retry import RetryPolicy, fetch_with_retry
-
 
 
 def collect_partition(job: Job, source: Source, store: Store,
@@ -19,7 +18,13 @@ def collect_partition(job: Job, source: Source, store: Store,
     A worker never marks a failed partition complete. Atomic persistence means
     a retry can restart from the last committed page without skipping records.
     """
-    state, written = store.load(job), 0
+    return sum(_committed_page_sizes(job, source, store, policy))
+
+
+def _committed_page_sizes(job: Job, source: Source, store: Store,
+                          policy: RetryPolicy) -> Iterator[int]:
+    """Report progress only after the store confirms a page and its checkpoint."""
+    state = store.load(job)
     seen_cursors = set()
     while not state.complete:
         if state.cursor in seen_cursors:
@@ -32,12 +37,13 @@ def collect_partition(job: Job, source: Source, store: Store,
             raise Permanent('pagination_cycle')
         records = normalize_page(job.stage, page.rows)
         state = store.commit_page(job, state, page, records)
-        written += len(records)
-    return written
+        yield len(records)
 
 
 @dataclass(frozen=True)
 class Outcome:
+    """Count confirmed writes this run, including progress before a failure."""
+
     job: Job
     status: str
     records_written: int = 0
@@ -58,14 +64,17 @@ def run_jobs(jobs: Iterable[Job], resources: WorkerResources,
         raise ValueError('workers must be a positive integer')
 
     def worker(job):
+        written = 0
         try:
             with resources(job) as (source, store):
-                return Outcome(job, 'complete', collect_partition(job, source, store))
+                for size in _committed_page_sizes(job, source, store, RetryPolicy()):
+                    written += size
+                return Outcome(job, 'complete', written)
         except CollectionError:
-            return Outcome(job, 'needs_review')
+            return Outcome(job, 'needs_review', written)
         except Exception:
             # Suppress exception text: client and DB errors can contain secrets.
-            return Outcome(job, 'internal_error')
+            return Outcome(job, 'internal_error', written)
 
     iterator = iter(jobs)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='collector') as pool:
