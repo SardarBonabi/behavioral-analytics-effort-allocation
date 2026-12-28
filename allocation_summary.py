@@ -93,6 +93,17 @@ def summarize_activity_mix(panel, *, segment_columns=()):
     return pd.concat(parts).reset_index()
 
 
+def _visibility_flags(features):
+    public = features["public_contributions"].gt(0)
+    private = features["private_contributions"].gt(0)
+    return pd.DataFrame({
+        "public_only": public & ~private,
+        "private_only": private & ~public,
+        "both": public & private,
+        "inactive": ~public & ~private,
+    })
+
+
 def summarize_visibility(panel, *, segment_columns=()):
     """Count developers by public and private participation in each observed week.
 
@@ -101,19 +112,48 @@ def summarize_visibility(panel, *, segment_columns=()):
     weekly allocation shares to distinguish participation from volume.
     """
     features, keys = _summary_inputs(panel, segment_columns)
-    categories = ["public_only", "private_only", "both", "inactive"]
-    if set(categories).intersection(keys):
+    flags = _visibility_flags(features)
+    if set(flags).intersection(keys):
         raise ValueError("Segment names must be separate from visibility counts")
 
-    public = features["public_contributions"].gt(0)
-    private = features["private_contributions"].gt(0)
-    flags = pd.DataFrame({
-        "public_only": public & ~private,
-        "private_only": private & ~public,
-        "both": public & private,
-        "inactive": ~public & ~private,
-    })
     groups = [features[key] for key in keys]
     counts = flags.groupby(groups, observed=True).sum()
-    counts["observed_developers"] = counts[categories].sum(axis=1)
+    counts["observed_developers"] = counts.sum(axis=1)
     return counts.reset_index()
+
+
+def visibility_transitions(panel, *, start_week, end_week, segment_columns=()):
+    """Track the starting cohort across two explicitly selected weeks.
+
+    Use chronologically sortable week labels. Group by starting segment
+    and participation state. Shares use everyone in that starting group,
+    including developers missing at follow-up.
+    A missing follow-up is distinct from observed inactivity. Developers
+    first seen at follow-up are outside the denominator.
+    """
+    features, keys = _summary_inputs(panel, segment_columns)
+    reserved = {"start_week", "end_week", "start_state", "end_state",
+                "developers", "cohort_size", "share_of_cohort"}
+    if reserved.intersection(keys):
+        raise ValueError("Segment names must be separate from transition fields")
+    if start_week >= end_week:
+        raise ValueError("Select two distinct weeks in chronological order")
+    start = features["week"].eq(start_week)
+    end = features["week"].eq(end_week)
+    if not start.any() or not end.any():
+        raise ValueError("Both weeks must be represented in the panel")
+
+    flags = _visibility_flags(features)
+    states = flags.astype(bool).idxmax(axis=1)
+    cohort = features.loc[start, ["developer", *segment_columns]].copy()
+    cohort["start_state"] = states.loc[start]
+    follow_up = features.loc[end, ["developer"]].assign(end_state=states.loc[end])
+    paired = cohort.merge(follow_up, on="developer", how="left", validate="one_to_one")
+    paired["end_state"] = paired["end_state"].fillna("unobserved")
+
+    groups = [*segment_columns, "start_state"]
+    counts = paired.groupby([*groups, "end_state"], observed=True).size()
+    result = counts.rename("developers").reset_index()
+    result["cohort_size"] = result.groupby(groups, observed=True)["developers"].transform("sum")
+    result["share_of_cohort"] = result["developers"] / result["cohort_size"]
+    return result.assign(start_week=start_week, end_week=end_week)
