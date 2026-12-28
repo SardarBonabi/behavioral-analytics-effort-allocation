@@ -1,4 +1,5 @@
 """Representative breadth metrics. Research under review. Full code and data are proprietary."""
+import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype
 
@@ -48,4 +49,33 @@ def summarize_project_breadth(records, coverage: pd.DataFrame) -> pd.DataFrame:
     weekly = counts.reindex(calendar, fill_value=0)
     weekly["returning_projects"] = weekly["active_projects"] - weekly["new_projects"]
     weekly["entered_any_project"] = weekly["new_projects"].gt(0)
+    return weekly.reset_index()
+
+
+def summarize_project_concentration(records, coverage: pd.DataFrame) -> pd.DataFrame:
+    """Measure how evenly weekly contributions are spread across projects.
+
+    The effective project count is the reciprocal of the sum of squared
+    project shares. Two equally active projects count as two. With activity
+    concentrated in one project, the measure approaches one. Shares use
+    verified project detail only and remain undefined for inactive weeks.
+    """
+    history, calendar = covered_project_history(records, coverage)
+    keys = ["developer", "week"]
+    volume = history["contributions"].astype("float64")
+    groups = [history[key] for key in keys]
+    total = volume.groupby(groups).transform("sum")
+    if not np.isfinite(total).all():
+        raise ValueError("Weekly project volume exceeds the supported numeric range")
+
+    # Project activity already combines categories and excludes zero counts.
+    share = volume.div(total)
+    summary = history.assign(share=share, squared=share.pow(2)).groupby(keys).agg(
+        active_projects=("project", "size"),
+        largest_project_share=("share", "max"),
+        concentration=("squared", "sum"),
+    )
+    summary["effective_projects"] = 1 / summary["concentration"]
+    weekly = summary.reindex(calendar)
+    weekly["active_projects"] = weekly["active_projects"].fillna(0).astype("int64")
     return weekly.reset_index()
